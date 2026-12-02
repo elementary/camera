@@ -296,7 +296,7 @@ public class Camera.Widgets.CameraView : Gtk.Box {
     }
 
     public void take_photo () {
-        if (recording || pipeline == null) {
+        if (recording || pipeline == null || current_device == null) {
             return;
         }
 
@@ -305,6 +305,13 @@ public class Camera.Widgets.CameraView : Gtk.Box {
         pipeline.sync_children_states ();
 
         var photo_src = current_device.create_element (VIDEO_SRC_NAME);
+        if (photo_src == null) {
+            warning ("Could not create video source element for photo");
+            create_pipeline (current_device);
+            recording = false;
+            return;
+        }
+
         var brightness_value = GLib.Value (typeof (double));
         color_balance.get_property ("brightness", ref brightness_value);
         var contrast_value = GLib.Value (typeof (double));
@@ -329,34 +336,42 @@ public class Camera.Widgets.CameraView : Gtk.Box {
             var input_caps = picture_pipeline.get_by_name ("input-caps");
             input_caps.set_property ("caps", Gst.Caps.from_string (SUPPORTED_CAPS));
             picture_pipeline.add (photo_src);
-            photo_src.link (input_caps);
+            if (!photo_src.link (input_caps)) {
+                throw new GLib.IOError.FAILED ("Could not link video source element for photo");
+            }
         } catch (Error e) {
             warning ("Could not make picture pipeline for photo - %s", e.message);
+            create_pipeline (current_device);
+            recording = false;
             return;
         }
 
-        var filesink = picture_pipeline.get_by_name ("filesink");
-        filesink.get_static_pad ("sink").add_probe (Gst.PadProbeType.EVENT_DOWNSTREAM, (pad, info) => {
-            if (info.get_event ().type == Gst.EventType.EOS) {
-                Idle.add (() => {
+        picture_pipeline.get_bus ().add_watch (GLib.Priority.DEFAULT, (bus, message) => {
+            switch (message.type) {
+                case Gst.MessageType.EOS:
                     picture_pipeline.set_state (Gst.State.NULL);
                     play_shutter_sound ();
                     create_pipeline (current_device);
-
                     recording = false;
                     return Source.REMOVE;
-                });
-
-                return Gst.PadProbeReturn.REMOVE;
+                case Gst.MessageType.ERROR:
+                    Error err;
+                    string debug_info;
+                    message.parse_error (out err, out debug_info);
+                    warning ("Could not take photo - %s (%s)", err.message, debug_info);
+                    picture_pipeline.set_state (Gst.State.NULL);
+                    create_pipeline (current_device);
+                    recording = false;
+                    return Source.REMOVE;
+                default:
+                    return Source.CONTINUE;
             }
-
-            return Gst.PadProbeReturn.PASS;
         });
 
         picture_pipeline.set_state (Gst.State.PLAYING);
         picture_pipeline.sync_children_states ();
 
-        Gst.Debug.BIN_TO_DOT_FILE (pipeline, Gst.DebugGraphDetails.VERBOSE, "snapshot");
+        Gst.Debug.BIN_TO_DOT_FILE (picture_pipeline, Gst.DebugGraphDetails.VERBOSE, "snapshot");
     }
 
     public void start_recording () {
