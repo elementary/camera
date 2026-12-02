@@ -21,7 +21,8 @@
  */
 
 public class Camera.Widgets.CameraView : Gtk.Box {
-    private const string VIDEO_SRC_NAME = "v4l2src";
+    private const string VIDEO_SRC_NAME = "videosrc";
+    private const string SUPPORTED_CAPS = "video/x-raw;image/jpeg";
     public signal void recording_finished (string file_path);
 
     private Gtk.Stack stack;
@@ -106,9 +107,7 @@ public class Camera.Widgets.CameraView : Gtk.Box {
 
         append (stack);
 
-        var caps = new Gst.Caps.empty_simple ("video/x-raw");
-        caps.append (new Gst.Caps.empty_simple ("image/jpeg"));
-        monitor.add_filter ("Video/Source", caps);
+        monitor.add_filter ("Video/Source", Gst.Caps.from_string (SUPPORTED_CAPS));
 
         init_device_timeout_id = Timeout.add_seconds (2, () => {
             if (n_cameras == 0) {
@@ -224,7 +223,20 @@ public class Camera.Widgets.CameraView : Gtk.Box {
             }
 
             var device_src = camera.create_element (VIDEO_SRC_NAME);
+            if (device_src == null) {
+                throw new GLib.IOError.FAILED (
+                    "Could not create video source element for \"%s\"",
+                    camera.display_name
+                );
+            }
+
+            // decodebin advertises ANY caps. GStreamer device providers that
+            // negotiate formats downstream (notably pipewiresrc) would then
+            // offer no formats at all and fail with "target not found".
+            // Constrain the source to the formats the app actually supports
+            // before handing the stream to decodebin.
             pipeline = (Gst.Pipeline) Gst.parse_launch (
+                "capsfilter name=input-caps ! " +
                 "decodebin name=decodebin ! " +
                 "videoflip method=horizontal-flip name=hflip ! " +
                 "videobalance name=balance ! " +
@@ -235,8 +247,16 @@ public class Camera.Widgets.CameraView : Gtk.Box {
                 "videoscale name=videoscale"
             );
 
+            var input_caps = pipeline.get_by_name ("input-caps");
+            input_caps.set_property ("caps", Gst.Caps.from_string (SUPPORTED_CAPS));
+
             pipeline.add (device_src);
-            device_src.link (pipeline.get_by_name ("decodebin"));
+            if (!device_src.link (input_caps)) {
+                throw new GLib.IOError.FAILED (
+                    "Could not link video source element for \"%s\"",
+                    camera.display_name
+                );
+            }
             tee = pipeline.get_by_name ("tee");
             hflip = (pipeline.get_by_name ("hflip") as Gst.Video.Direction);
             color_balance = (pipeline.get_by_name ("balance") as Gst.Video.ColorBalance);
