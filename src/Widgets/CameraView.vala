@@ -304,22 +304,32 @@ public class Camera.Widgets.CameraView : Gtk.Box {
         pipeline.set_state (Gst.State.NULL);
         pipeline.sync_children_states ();
 
-        var preview_video_src = (Gst.Element) pipeline.get_by_name (VIDEO_SRC_NAME);
-        string device_path;
-        preview_video_src.get ("device", out device_path);
+        var photo_src = current_device.create_element (VIDEO_SRC_NAME);
         var brightness_value = GLib.Value (typeof (double));
         color_balance.get_property ("brightness", ref brightness_value);
         var contrast_value = GLib.Value (typeof (double));
         color_balance.get_property ("contrast", ref contrast_value);
+        var flip_method = horizontal_flip ? "horizontal-flip" : "none";
+        var photo_path = Camera.Utils.get_new_media_filename (Camera.Utils.ActionType.PHOTO);
         Gst.Pipeline picture_pipeline;
         try {
-             picture_pipeline = (Gst.Pipeline) Gst.parse_launch (
-                "v4l2src device=%s name=%s num-buffers=1 !".printf (device_path, VIDEO_SRC_NAME) +
-                "videoscale ! video/x-raw, width=%d, height=%d !".printf (picture_width, picture_height) +
-                "videoflip method=%s !".printf ((horizontal_flip)?"horizontal-flip":"none") +
-                "videobalance brightness=%s contrast=%s !".printf (brightness_value.get_double ().to_string (), contrast_value.get_double ().to_string ()) +
-                "jpegenc ! filesink location=%s name=filesink".printf (Camera.Utils.get_new_media_filename (Camera.Utils.ActionType.PHOTO))
+            picture_pipeline = (Gst.Pipeline) Gst.parse_launch (
+                "capsfilter name=input-caps ! " +
+                "decodebin ! " +
+                "identity eos-after=1 ! " +
+                "videoconvert ! " +
+                "videoscale ! video/x-raw, width=%d, height=%d ! ".printf (picture_width, picture_height) +
+                "videoflip method=%s ! ".printf (flip_method) +
+                "videobalance brightness=%s contrast=%s ! ".printf (
+                    brightness_value.get_double ().to_string (),
+                    contrast_value.get_double ().to_string ()
+                ) +
+                "jpegenc ! filesink location=%s name=filesink".printf (photo_path)
             );
+            var input_caps = picture_pipeline.get_by_name ("input-caps");
+            input_caps.set_property ("caps", Gst.Caps.from_string (SUPPORTED_CAPS));
+            picture_pipeline.add (photo_src);
+            photo_src.link (input_caps);
         } catch (Error e) {
             warning ("Could not make picture pipeline for photo - %s", e.message);
             return;
