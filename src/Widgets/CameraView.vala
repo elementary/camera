@@ -21,7 +21,8 @@
  */
 
 public class Camera.Widgets.CameraView : Gtk.Box {
-    private const string VIDEO_SRC_NAME = "v4l2src";
+    private const string VIDEO_SRC_NAME = "videosrc";
+    private const string SUPPORTED_CAPS = "video/x-raw;image/jpeg";
     public signal void recording_finished (string file_path);
 
     private Gtk.Stack stack;
@@ -106,9 +107,7 @@ public class Camera.Widgets.CameraView : Gtk.Box {
 
         append (stack);
 
-        var caps = new Gst.Caps.empty_simple ("video/x-raw");
-        caps.append (new Gst.Caps.empty_simple ("image/jpeg"));
-        monitor.add_filter ("Video/Source", caps);
+        monitor.add_filter ("Video/Source", Gst.Caps.from_string (SUPPORTED_CAPS));
 
         init_device_timeout_id = Timeout.add_seconds (2, () => {
             if (n_cameras == 0) {
@@ -224,7 +223,20 @@ public class Camera.Widgets.CameraView : Gtk.Box {
             }
 
             var device_src = camera.create_element (VIDEO_SRC_NAME);
+            if (device_src == null) {
+                throw new GLib.IOError.FAILED (
+                    "Could not create video source element for \"%s\"",
+                    camera.display_name
+                );
+            }
+
+            // decodebin advertises ANY caps. GStreamer device providers that
+            // negotiate formats downstream (notably pipewiresrc) would then
+            // offer no formats at all and fail with "target not found".
+            // Constrain the source to the formats the app actually supports
+            // before handing the stream to decodebin.
             pipeline = (Gst.Pipeline) Gst.parse_launch (
+                "capsfilter name=input-caps ! " +
                 "decodebin name=decodebin ! " +
                 "videoflip method=horizontal-flip name=hflip ! " +
                 "videobalance name=balance ! " +
@@ -235,8 +247,16 @@ public class Camera.Widgets.CameraView : Gtk.Box {
                 "videoscale name=videoscale"
             );
 
+            var input_caps = pipeline.get_by_name ("input-caps");
+            input_caps.set_property ("caps", Gst.Caps.from_string (SUPPORTED_CAPS));
+
             pipeline.add (device_src);
-            device_src.link (pipeline.get_by_name ("decodebin"));
+            if (!device_src.link (input_caps)) {
+                throw new GLib.IOError.FAILED (
+                    "Could not link video source element for \"%s\"",
+                    camera.display_name
+                );
+            }
             tee = pipeline.get_by_name ("tee");
             hflip = (pipeline.get_by_name ("hflip") as Gst.Video.Direction);
             color_balance = (pipeline.get_by_name ("balance") as Gst.Video.ColorBalance);
@@ -276,7 +296,7 @@ public class Camera.Widgets.CameraView : Gtk.Box {
     }
 
     public void take_photo () {
-        if (recording || pipeline == null) {
+        if (recording || pipeline == null || current_device == null) {
             return;
         }
 
@@ -284,49 +304,74 @@ public class Camera.Widgets.CameraView : Gtk.Box {
         pipeline.set_state (Gst.State.NULL);
         pipeline.sync_children_states ();
 
-        var preview_video_src = (Gst.Element) pipeline.get_by_name (VIDEO_SRC_NAME);
-        string device_path;
-        preview_video_src.get ("device", out device_path);
+        var photo_src = current_device.create_element (VIDEO_SRC_NAME);
+        if (photo_src == null) {
+            warning ("Could not create video source element for photo");
+            create_pipeline (current_device);
+            recording = false;
+            return;
+        }
+
         var brightness_value = GLib.Value (typeof (double));
         color_balance.get_property ("brightness", ref brightness_value);
         var contrast_value = GLib.Value (typeof (double));
         color_balance.get_property ("contrast", ref contrast_value);
+        var flip_method = horizontal_flip ? "horizontal-flip" : "none";
+        var photo_path = Camera.Utils.get_new_media_filename (Camera.Utils.ActionType.PHOTO);
         Gst.Pipeline picture_pipeline;
         try {
-             picture_pipeline = (Gst.Pipeline) Gst.parse_launch (
-                "v4l2src device=%s name=%s num-buffers=1 !".printf (device_path, VIDEO_SRC_NAME) +
-                "videoscale ! video/x-raw, width=%d, height=%d !".printf (picture_width, picture_height) +
-                "videoflip method=%s !".printf ((horizontal_flip)?"horizontal-flip":"none") +
-                "videobalance brightness=%s contrast=%s !".printf (brightness_value.get_double ().to_string (), contrast_value.get_double ().to_string ()) +
-                "jpegenc ! filesink location=%s name=filesink".printf (Camera.Utils.get_new_media_filename (Camera.Utils.ActionType.PHOTO))
+            picture_pipeline = (Gst.Pipeline) Gst.parse_launch (
+                "capsfilter name=input-caps ! " +
+                "decodebin ! " +
+                "identity eos-after=1 ! " +
+                "videoconvert ! " +
+                "videoscale ! video/x-raw, width=%d, height=%d ! ".printf (picture_width, picture_height) +
+                "videoflip method=%s ! ".printf (flip_method) +
+                "videobalance brightness=%s contrast=%s ! ".printf (
+                    brightness_value.get_double ().to_string (),
+                    contrast_value.get_double ().to_string ()
+                ) +
+                "jpegenc ! filesink location=%s name=filesink".printf (photo_path)
             );
+            var input_caps = picture_pipeline.get_by_name ("input-caps");
+            input_caps.set_property ("caps", Gst.Caps.from_string (SUPPORTED_CAPS));
+            picture_pipeline.add (photo_src);
+            if (!photo_src.link (input_caps)) {
+                throw new GLib.IOError.FAILED ("Could not link video source element for photo");
+            }
         } catch (Error e) {
             warning ("Could not make picture pipeline for photo - %s", e.message);
+            create_pipeline (current_device);
+            recording = false;
             return;
         }
 
-        var filesink = picture_pipeline.get_by_name ("filesink");
-        filesink.get_static_pad ("sink").add_probe (Gst.PadProbeType.EVENT_DOWNSTREAM, (pad, info) => {
-            if (info.get_event ().type == Gst.EventType.EOS) {
-                Idle.add (() => {
+        picture_pipeline.get_bus ().add_watch (GLib.Priority.DEFAULT, (bus, message) => {
+            switch (message.type) {
+                case Gst.MessageType.EOS:
                     picture_pipeline.set_state (Gst.State.NULL);
                     play_shutter_sound ();
                     create_pipeline (current_device);
-
                     recording = false;
                     return Source.REMOVE;
-                });
-
-                return Gst.PadProbeReturn.REMOVE;
+                case Gst.MessageType.ERROR:
+                    Error err;
+                    string debug_info;
+                    message.parse_error (out err, out debug_info);
+                    warning ("Could not take photo - %s (%s)", err.message, debug_info);
+                    picture_pipeline.set_state (Gst.State.NULL);
+                    create_pipeline (current_device);
+                    recording = false;
+                    return Source.REMOVE;
+                default:
+                    return Source.CONTINUE;
             }
-
-            return Gst.PadProbeReturn.PASS;
         });
 
         picture_pipeline.set_state (Gst.State.PLAYING);
         picture_pipeline.sync_children_states ();
 
-        Gst.Debug.BIN_TO_DOT_FILE (pipeline, Gst.DebugGraphDetails.VERBOSE, "snapshot");
+        Gst.Debug.BIN_TO_DOT_FILE (picture_pipeline, Gst.DebugGraphDetails.VERBOSE, "snapshot");
     }
 
     public void start_recording () {
