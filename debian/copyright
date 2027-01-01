@@ -5,10 +5,7 @@ Source: https://github.com/elementary/camera
 Files: *
 Copyright: 2011-2014 elementary LLC.
            2011-2014 Mario Guerriero <mario@elementaryos.org>
-License: GPL-3.0+
-
-Files: debian/*
-Copyright: 2016 Cody Garver <cody@elementary.io>
+           2016 Cody Garver <cody@elementary.io>
 License: GPL-3.0+
 
 License: GPL-3.0+
