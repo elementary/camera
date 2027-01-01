@@ -1,5 +1,6 @@
 Source: io.elementary.camera
 Section: x11
+Priority: optional
 Maintainer: elementary <builds@elementary.io>
 Build-Depends: appstream,
                debhelper-compat (= 12),
