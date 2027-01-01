@@ -2,7 +2,7 @@ Source: io.elementary.camera
 Section: x11
 Maintainer: elementary <builds@elementary.io>
 Build-Depends: appstream,
-               debhelper (>= 10.5.1),
+               debhelper-compat (= 12),
                desktop-file-utils,
                gettext,
                libcanberra-dev,
